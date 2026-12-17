@@ -25,7 +25,7 @@ function useCounts(node: ResultNode, steps: Step[], schema: Schema) {
       const { query, params } = searchAroundQuery(node, step, schema, true);
 
       runQuery(query, params).then(
-        (result) => setCounts((previous) => new Map(previous).set(stepLabel(step), result.count)),
+        (result) => setCounts((previous) => new Map(previous).set(stepLabel(step), Number(result.rows[0][0]))),
         () => setCounts((previous) => new Map(previous).set(stepLabel(step), null)),
       );
     }

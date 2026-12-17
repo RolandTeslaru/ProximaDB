@@ -9,11 +9,12 @@ interface Props {
   onQueryChange: (query: string) => void;
   onParamsChange: (params: string) => void;
   onRun: () => void;
+  onAnalyze: () => void;
   /** Empties the graph; disabled when there is nothing on it. */
   onClear: (() => void) | null;
 }
 
-export function QueryEditor({ query, params, running, onQueryChange, onParamsChange, onRun, onClear }: Props) {
+export function QueryEditor({ query, params, running, onQueryChange, onParamsChange, onRun, onAnalyze, onClear }: Props) {
   function runOnModEnter(event: KeyboardEvent) {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
@@ -67,6 +68,7 @@ export function QueryEditor({ query, params, running, onQueryChange, onParamsCha
       </div>
       <div className="editor-actions">
         <Button intent="primary" icon="play" text="Run" loading={running} onClick={onRun} />
+        <Button icon="code" text="Inspect" disabled={running} onClick={onAnalyze} />
         <PopoverNext content={examples} placement="bottom-start">
           <Button icon="properties" endIcon="caret-down" text="Examples" />
         </PopoverNext>

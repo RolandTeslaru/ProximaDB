@@ -93,13 +93,17 @@ struct Fit {
 
 
 fn fit(graph: &Graph, hop: &Hop, left: &[NodeTypeId], right: &[NodeTypeId]) -> Fit {
-    let (min, max) = (hop.min as usize, hop.max as usize);
     let type_count = graph.node_types.len();
     let steps: Vec<(LinkTypeId, NodeTypeId, NodeTypeId)> = hop
         .link_types
         .iter()
         .flat_map(|&l| steps(graph, l, hop.direction))
         .collect();
+
+    let Some(max) = hop.max else {
+        return unbounded(type_count, &steps, hop, left, right);
+    };
+    let (min, max) = (hop.min as usize, max as usize);
 
     // forward[k]: reachable from `left` in k links. backward[k]: reaching `right` in k links.
     let mut forward = vec![set_of(type_count, left)];
@@ -155,8 +159,58 @@ fn fit(graph: &Graph, hop: &Hop, left: &[NodeTypeId], right: &[NodeTypeId]) -> F
 }
 
 
-/// The (link type, start type, end type) a walk can take over `l` in `direction`: Forward goes from its from-type to
-/// its to-type, Backward the other way, Both either.
+/// For * and + a type is reachable if it belongs to the transitive closure. Propagate
+/// from both ends, then keep the steps that join a possible prefix to a possible suffix.
+fn unbounded(
+    count: usize,
+    steps: &[(LinkTypeId, NodeTypeId, NodeTypeId)],
+    hop: &Hop,
+    left: &[NodeTypeId],
+    right: &[NodeTypeId],
+) -> Fit {
+    let mut forward = set_of(count, left);
+    let mut backward = set_of(count, right);
+
+    loop {
+        let mut changed = false;
+        for &(_, from, to) in steps {
+            if forward[from.index()] && !forward[to.index()] {
+                forward[to.index()] = true;
+                changed = true;
+            }
+            if backward[to.index()] && !backward[from.index()] {
+                backward[from.index()] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Only * accepts a match without taking a step.
+    let mut starts = set_of(count, if hop.min == 0 { right } else { &[] });
+    let mut ends = set_of(count, if hop.min == 0 { left } else { &[] });
+    let mut links = Vec::new();
+    for &(link, from, to) in steps {
+        if forward[from.index()] && backward[to.index()] {
+            starts[from.index()] = true;
+            ends[to.index()] = true;
+            if links.last() != Some(&link) {
+                links.push(link);
+            }
+        }
+    }
+
+    Fit {
+        links,
+        left: left.iter().copied().filter(|t| starts[t.index()]).collect(),
+        right: right.iter().copied().filter(|t| ends[t.index()]).collect(),
+    }
+}
+
+
+/// Type transitions in traversal order, including both orientations for an undirected hop.
 fn steps(
     graph: &Graph,
     l: LinkTypeId,

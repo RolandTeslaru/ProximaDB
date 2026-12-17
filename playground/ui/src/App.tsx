@@ -2,9 +2,8 @@ import { Callout, hideContextMenu, Intent, Menu, MenuItem, NonIdealState, showCo
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import {
   ApiError,
-  fetchProperties,
   fetchSchema,
-  runGql,
+  analyzeQuery,
   runQuery,
   type ParsedQuery,
   type QueryResult,
@@ -34,18 +33,6 @@ import { RunQuery, runSummary, SearchHistory, type SearchAroundRun } from "./Sea
 
 /** How long newly added nodes stay highlighted. */
 const NEW_HIGHLIGHT_MS = 2500;
-
-/** Reads the properties of these nodes; a node whose lookup fails just has empty cells. */
-async function nodeProperties(nodes: ResultNode[]): Promise<Map<string, Properties>> {
-  const entries = await Promise.all(
-    nodes.map(async (node) => {
-      const properties = await fetchProperties(node.type, node.key).catch(() => ({}));
-      return [node.id, properties] as const;
-    }),
-  );
-
-  return new Map(entries);
-}
 
 function parseParams(text: string): Record<string, unknown> {
   if (text.trim() === "") return {};
@@ -91,9 +78,7 @@ function Status({ result, parsed, activity, error }: StatusProps) {
               {parsed.warnings.length} {parsed.warnings.length === 1 ? "warning" : "warnings"}
             </Tag>
           )}
-          <span className="hint">
-            Running queries isn't built yet, so this is what the parser and type checker made of it.
-          </span>
+          <span className="hint">Inspection only. Choose Run to execute this query.</span>
         </div>
         {parsed.warnings.map((warning, i) => (
           <Callout key={i} intent={Intent.WARNING} icon="warning-sign" compact>
@@ -113,7 +98,7 @@ function Status({ result, parsed, activity, error }: StatusProps) {
             query
           </Tag>
           <Tag minimal intent={Intent.PRIMARY}>
-            count {result.count}
+            {result.rows.length} of {result.count} rows
           </Tag>
           {result.engineMicros !== null && <Tag minimal>engine {result.engineMicros} µs</Tag>}
           {result.path_length !== undefined && <Tag minimal>path length {result.path_length}</Tag>}
@@ -127,6 +112,9 @@ function Status({ result, parsed, activity, error }: StatusProps) {
       ) : (
         !activity && <div className="status hint">Run a query to see its answer.</div>
       )}
+      {result?.warnings.map((warning, i) => (
+        <Callout key={i} intent={Intent.WARNING} icon="warning-sign" compact>{warning.message}</Callout>
+      ))}
       {activity?.kind === "search" && (
         <div className="status">
           <Tag minimal intent={Intent.SUCCESS} icon="search-around">
@@ -175,27 +163,27 @@ export function App() {
     return () => clearTimeout(timer);
   }, [newIds]);
 
-  async function run() {
+  async function run(inspect = false) {
     setRunning(true);
 
     try {
-      const gqlAnswer = await runGql(query, parseParams(params));
-
-      if (gqlAnswer.kind === "parsed") {
-        setParsed(gqlAnswer.parsed);
+      const values = parseParams(params);
+      if (inspect) {
+        setParsed(await analyzeQuery(query, values));
         setResult(null);
         setError(null);
         setActivity(null);
+        setSelectedId(null);
+        setCanvas(EMPTY_CANVAS);
         return;
       }
 
-      const answer = gqlAnswer.result;
-      const answerProperties = await nodeProperties(answer.nodes);
+      const answer = await runQuery(query, values);
 
       setParsed(null);
       setResult(answer);
       setCanvas(canvasFromResult(answer));
-      setProperties(answerProperties);
+      setProperties(answer.properties);
       setError(null);
       setActivity(null);
       setReplaceId((id) => id + 1);
@@ -221,7 +209,6 @@ export function App() {
       const label = `${stepLabel(step)} from ${node.key}`;
       const merged = mergeIntoCanvas(canvasRef.current, answer, `search around: ${label}`);
       const addedNodes = merged.canvas.nodes.filter((candidate) => merged.addedIds.includes(candidate.id));
-      const addedProperties = await nodeProperties(addedNodes);
 
       const searchRun: SearchAroundRun = {
         label,
@@ -233,7 +220,7 @@ export function App() {
       };
 
       setCanvas(merged.canvas);
-      setProperties((previous) => new Map([...previous, ...addedProperties]));
+      setProperties((previous) => new Map([...previous, ...answer.properties]));
       setNewIds(new Set(merged.addedIds));
       setMergeId((id) => id + 1);
       setHistory((previous) => [searchRun, ...previous]);
@@ -264,6 +251,7 @@ export function App() {
     setResult(null);
     setSelectedId(null);
     setError(null);
+    setParsed(null);
     setActivity({ kind: "note", text: "Graph cleared. Run a query to start again." });
   }
 
@@ -303,7 +291,12 @@ export function App() {
 
   const colours = useMemo(() => typeColours(schema), [schema]);
   const selected = canvas.nodes.find((node) => node.id === selectedId) ?? null;
-  const countOnly = result && result.nodes.length === 0 ? result.count : null;
+  const tableOnly = result && result.rows.length > 0 && result.nodes.length === 0;
+  const byId = useMemo(() => new Map(canvas.nodes.map((node) => [node.id, node])), [canvas]);
+  // One node per row keeps the property table and context menu in actual RETURN order.
+  const nodeRows = result?.columns.length === 1 && result.rows.every(([cell]) =>
+    cell && typeof cell === "object" && "id" in cell
+  ) ? result.rows.flatMap(([cell]) => byId.get((cell as ResultNode).id) ?? []) : null;
 
   return (
     <div className="app">
@@ -314,13 +307,14 @@ export function App() {
           running={running}
           onQueryChange={setQuery}
           onParamsChange={setParams}
-          onRun={run}
-          onClear={canvas.nodes.length > 0 ? clear : null}
+          onRun={() => run()}
+          onAnalyze={() => run(true)}
+          onClear={parsed || result || canvas.nodes.length > 0 ? clear : null}
         />
         <Status result={result} parsed={parsed} activity={activity} error={error} />
       </header>
       <main className="main">
-        <section className="results-area">
+        <section className={tableOnly ? "results-area table-only" : "results-area"}>
           {parsed ? (
             <ParsedView parsed={parsed} />
           ) : (
@@ -341,17 +335,15 @@ export function App() {
                 ) : (
                   <NonIdealState
                     icon="graph"
-                    title={countOnly !== null ? "Nothing to draw" : error ? "The query failed" : "Nothing on the graph"}
-                    description={
-                      countOnly !== null ? "A query that only counts draws nothing; see the table." : "Run a query."
-                    }
+                    title={result ? "No rows returned" : error ? "The query failed" : "Nothing on the graph"}
+                    description={result ? "Check the pattern, filters and page bounds." : "Run a query."}
                   />
                 )}
               </div>
               <div className="table">
                 <ResultsTable
-                  rows={canvasRows(canvas)}
-                  count={countOnly}
+                  rows={canvas.expanded ? canvas.nodes : nodeRows ?? canvasRows(canvas)}
+                  projection={canvas.expanded || nodeRows?.length ? null : result}
                   expanded={canvas.expanded}
                   replaceId={replaceId}
                   properties={properties}

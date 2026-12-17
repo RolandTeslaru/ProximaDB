@@ -13,20 +13,31 @@ export interface ResultLink {
   type: string;
   from: string;
   to: string;
+  occurrence: number;
 }
 
+export type ResultCell = string | number | boolean | null | ResultNode | ResultLink;
+
 export interface QueryResult {
+  properties: Map<string, Properties>;
+  columns: string[];
+  rows: ResultCell[][];
+  warnings: QueryWarning[];
   nodes: ResultNode[];
   links: ResultLink[];
   count: number;
   truncated: boolean;
   path_length?: number;
-  seq: number;
   /** Engine time, from the response's statistics. */
   engineMicros: number | null;
 }
 
 export type Properties = Record<string, string | null>;
+type RawProperties = Record<string, string | number | boolean | null>;
+
+function propertyText(values: RawProperties): Properties {
+  return Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v === null ? null : String(v)]));
+}
 
 /** A failed call, with the message the server sent. */
 export class ApiError extends Error {}
@@ -77,68 +88,50 @@ export interface QueryWarning {
   end: number | null;
 }
 
-/**
- * What `POST /gql` answers. Once queries run: the rows `RETURN` asked for, the graph to draw (every node and link in
- * the rows, each once), and statistics. For now the server only parses, so a valid query comes back as `parsed`.
- */
-type GqlResponse =
-  | { parsed: ParsedQuery }
-  | {
-      columns: string[];
-      rows: unknown[][];
-      graph: { nodes: ResultNode[]; links: ResultLink[] };
-      stats: { rows: number; engine_us: number; truncated: boolean; path_length?: number };
-    };
+interface GqlResponse {
+  parsed: ParsedQuery;
+  columns: string[];
+  rows: ResultCell[][];
+  graph: { nodes: (ResultNode & { properties: RawProperties })[]; links: ResultLink[] };
+  stats: { rows: number; total: number; engine_us: number; truncated: boolean; path_length?: number };
+}
 
-export type GqlAnswer = { kind: "result"; result: QueryResult } | { kind: "parsed"; parsed: ParsedQuery };
-
-export async function runGql(query: string, params: Record<string, unknown>): Promise<GqlAnswer> {
+async function request(query: string, params: Record<string, unknown>, analyzeOnly: boolean) {
   const response = await fetch("/gql", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ query, params }),
+    body: JSON.stringify({ query, params, analyze_only: analyzeOnly }),
   });
 
-  if (!response.ok) {
-    throw new ApiError(await errorMessage(response));
-  }
-
-  const body = (await response.json()) as GqlResponse;
-
-  if ("parsed" in body) {
-    return { kind: "parsed", parsed: body.parsed };
-  }
-
-  return {
-    kind: "result",
-    result: {
-      nodes: body.graph.nodes,
-      links: body.graph.links,
-      count: body.stats.rows,
-      truncated: body.stats.truncated,
-      path_length: body.stats.path_length,
-      seq: 0,
-      engineMicros: body.stats.engine_us,
-    },
-  };
+  if (!response.ok) throw new ApiError(await errorMessage(response));
+  return response.json();
 }
 
-/** A query whose answer is drawn (Search Around): only a result will do. */
+export async function analyzeQuery(query: string, params: Record<string, unknown>): Promise<ParsedQuery> {
+  const body: Pick<GqlResponse, "parsed"> = await request(query, params, true);
+  return body.parsed;
+}
+
 export async function runQuery(query: string, params: Record<string, unknown>): Promise<QueryResult> {
-  const answer = await runGql(query, params);
-
-  if (answer.kind === "parsed") {
-    throw new ApiError("the query is valid GQL, but running queries isn't built yet");
-  }
-
-  return answer.result;
+  const body: GqlResponse = await request(query, params, false);
+  return {
+    ...body.graph,
+    properties: new Map(body.graph.nodes.map((node) => [node.id, propertyText(node.properties)])),
+    columns: body.columns,
+    rows: body.rows,
+    warnings: body.parsed.warnings,
+    count: body.stats.total,
+    truncated: body.stats.truncated,
+    path_length: body.stats.path_length,
+    engineMicros: body.stats.engine_us,
+  };
 }
 
 /** A property's kind: string, integer, long, double, boolean, date or timestamp. */
 export type PropertyKind = string;
 
 export interface Schema {
-  nodeTypes: { name: string; primaryKey: string; properties: Record<string, PropertyKind> }[];
+  nodeTypes: { name: string; primaryKey: string; primaryKeyKind: PropertyKind; properties: Record<string, PropertyKind> }[];
   /** Link types a query can name; an object-backed one appears as its `.a` and `.b` halves. */
   linkTypes: { name: string; fromType: string; toType: string }[];
   /** Object-backed link types, e.g. BOUGHT from User to Product through Purchase. */
@@ -163,6 +156,6 @@ export async function fetchProperties(type: string, key: string): Promise<Proper
     throw new ApiError(await errorMessage(response));
   }
 
-  const body = (await response.json()) as { properties: Properties };
-  return body.properties;
+  const body = (await response.json()) as { properties: RawProperties };
+  return propertyText(body.properties);
 }

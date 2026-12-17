@@ -35,7 +35,7 @@ use crate::lexical_parser::ast::{
 };
 
 
-/// The most links one repeated link pattern may walk: `{1,1100}` at most.
+/// Maximum explicit bound for a repeated link. Unbounded reachability ends at a fixed point.
 pub const MAX_HOPS: u64 = 1_100;
 
 
@@ -91,7 +91,7 @@ pub fn typecheck(graph: &Graph, query: &Query) -> Result<CheckedQuery, TypeError
         &order,
     ));
 
-    Ok(CheckedQuery {
+    let checked = CheckedQuery {
         variables: scope.variables,
         paths,
         filters,
@@ -102,7 +102,23 @@ pub fn typecheck(graph: &Graph, query: &Query) -> Result<CheckedQuery, TypeError
         limit: query.returns.limit,
         parameters,
         warnings,
-    })
+    };
+
+    if checked.reachability().is_none() {
+        for (path, spans) in checked.paths.iter().zip(link_at) {
+            for (hop, at) in path.hops.iter().zip(spans) {
+                if hop.max.is_none() {
+                    return Err(TypeError::new(
+                        Code::BadRepeat,
+                        "unbounded walks need one link pattern and ANY SHORTEST, DISTINCT results or distinct counts",
+                        Some(at),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(checked)
 }
 
 
@@ -159,7 +175,7 @@ struct OpenHop {
     link_types: Vec<LinkTypeId>,
     direction: Direction,
     min: u32,
-    max: u32,
+    max: Option<u32>,
     at: Range<usize>,
 }
 
@@ -326,7 +342,7 @@ fn declare_link<'q>(
     let (min, max) = bounds(link.quantifier, at.clone())?;
 
     let variable = match &link.variable {
-        Some(name) if (min, max) != (1, 1) => {
+        Some(name) if (min, max) != (1, Some(1)) => {
             return Err(TypeError::new(
                 Code::NotSupported,
                 format!(
@@ -362,17 +378,22 @@ fn declare_link<'q>(
 
 
 /// A link pattern's repeat as (min, max): (1, 1) without one. (The parser already refuses min above max.)
-fn bounds(quantifier: Option<Quantifier>, at: Range<usize>) -> Result<(u32, u32), TypeError> {
+fn bounds(
+    quantifier: Option<Quantifier>,
+    at: Range<usize>,
+) -> Result<(u32, Option<u32>), TypeError> {
     let Some(Quantifier { min, max }) = quantifier else {
-        return Ok((1, 1));
+        return Ok((1, Some(1)));
     };
 
     let bad = |message: String| Err(TypeError::new(Code::BadRepeat, message, Some(at.clone())));
 
     let Some(max) = max else {
-        return bad(format!(
-            "a repeat needs an upper bound, like {{{min},5}} (at most {MAX_HOPS})"
-        ));
+        if min > 1 {
+            return bad("an unbounded repeat must start at zero or one".into());
+        }
+
+        return Ok((min as u32, None));
     };
 
     if max > MAX_HOPS {
@@ -385,7 +406,7 @@ fn bounds(quantifier: Option<Quantifier>, at: Range<usize>) -> Result<(u32, u32)
         return bad("{0} walks no links; leave the link pattern out".to_string());
     }
 
-    Ok((min as u32, max as u32))
+    Ok((min as u32, Some(max as u32)))
 }
 
 

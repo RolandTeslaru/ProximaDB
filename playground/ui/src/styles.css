@@ -67,6 +67,14 @@ textarea.mono {
   border-top: 1px solid #383e47;
 }
 
+.table-only .graph {
+  display: none;
+}
+
+.table-only .table {
+  height: 100%;
+}
+
 .side {
   width: 320px;
   padding: 12px;

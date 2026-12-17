@@ -23,8 +23,16 @@ export const EXAMPLES: Example[] = [
     params: { id: "ana" },
   },
   {
+    title: "Connected component size",
+    query: "MATCH ANY SHORTEST (a:User {nodeId: 'ana'})-[]-*(b) RETURN count(DISTINCT b)",
+  },
+  {
+    title: "Shortest routes to 10 devices",
+    query: "MATCH ANY SHORTEST (a:User {nodeId: 'ana'})-[]-*(b:Device) RETURN b ORDER BY b.nodeId LIMIT 10",
+  },
+  {
     title: "Shortest path",
-    query: "MATCH p = ANY SHORTEST (a:User {nodeId: 'dan'})-[]->{1,6}(b:Device {nodeId: 'd1'}) RETURN p",
+    query: "MATCH ANY SHORTEST (a:User {nodeId: 'dan'})-[]->{1,6}(b:Device {nodeId: 'd1'}) RETURN a, b",
   },
   {
     title: "Who works at a company",
@@ -40,8 +48,10 @@ export const EXAMPLES: Example[] = [
     query: "MATCH (a:User {nodeId: 'star'})<-[:FOLLOWS]-(b:User WHERE b.premium = true) RETURN count(b)",
   },
   {
-    title: "Active followers within 3 steps",
-    query: "MATCH (a:User {nodeId: 'ana'})((x)-[:FOLLOWS]->(y) WHERE y.status = 'active'){1,3}(b:User) RETURN b",
+    title: "Active users reached within 3 steps",
+    query: "MATCH (a:User {nodeId: 'ana'})-[:FOLLOWS]->{1,3}(b:User WHERE b.status = 'active') RETURN DISTINCT b",
   },
+  { title: "Users by status", query: "MATCH (u:User) RETURN u.status AS status, count(*) AS users ORDER BY users DESC" },
+  { title: "Top scores", query: "MATCH (u:User) RETURN u.nodeId AS user, u.score AS score ORDER BY score DESC LIMIT 10" },
   { title: "A hub's followers (131)", query: "MATCH (a:User {nodeId: 'star'})<-[:FOLLOWS]-(b:User) RETURN b" },
 ];

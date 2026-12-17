@@ -13,7 +13,7 @@ interface Props {
 }
 
 /**
- * Shows the selected node, re-reading its properties on every selection so CSV edits show up. Each property
+ * Shows the selected node, re-reading its properties on every selection so live edits show up. Each property
  * shows its kind from the server's schema, which says how to write it in a WHERE (`b.premium = true`, `b.age > 40`).
  */
 export function PropertiesPanel({ node, schema, colours }: Props) {

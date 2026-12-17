@@ -24,7 +24,7 @@ pub enum Code {
     NodeAndLink,
     /// A link variable written twice: `-[r]->(b)-[r]->`.
     LinkVariableReused,
-    /// A repeat without an upper bound, above `MAX_HOPS`, or `{0}`.
+    /// An unsafe unbounded walk, a bound above `MAX_HOPS`, or `{0}`.
     BadRepeat,
     /// A value of the wrong type: `a.age = 'old'`, `WHERE a.age`, `NOT a.name`, `-a.name`.
     WrongType,

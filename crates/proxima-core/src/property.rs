@@ -73,7 +73,7 @@ impl PropertyKind {
 
 
     /// The Arrow type a column of this kind is stored as, before strings are coded.
-    fn data_type(self) -> DataType {
+    pub fn data_type(self) -> DataType {
         match self {
             PropertyKind::String => DataType::Utf8,
             PropertyKind::Integer => DataType::Int32,
@@ -88,6 +88,7 @@ impl PropertyKind {
 
 
 /// One property of one node type: its values for every node of the type, in `NodeLocalId` order.
+#[derive(Clone)]
 pub struct PropertyColumn {
     pub name: String,
     pub kind: PropertyKind,
