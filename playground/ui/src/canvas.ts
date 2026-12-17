@@ -15,9 +15,9 @@ export interface Canvas extends DrawnGraph<CanvasNode> {
 
 export const EMPTY_CANVAS: Canvas = { nodes: [], links: [], expanded: false };
 
-/** Links are the same link when type and both ends match. */
+/** Links are identified by type, endpoints and occurrence for parallel links. */
 export function linkId(link: ResultLink): string {
-  return `${link.type}:${link.from}->${link.to}`;
+  return `${link.type}:${link.from}->${link.to}:${link.occurrence}`;
 }
 
 export function canvasFromResult(result: QueryResult): Canvas {

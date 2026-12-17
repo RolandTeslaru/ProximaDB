@@ -88,12 +88,15 @@ function pattern(step: Step): string {
 
 /** The GQL and parameters for one Search Around; `count` asks only for how many neighbours there are. */
 export function searchAroundQuery(node: ResultNode, step: Step, schema: Schema, count: boolean) {
-  const keyProperty = schema.nodeTypes.find((nodeType) => nodeType.name === node.type)!.primaryKey;
+  const { primaryKey, primaryKeyKind } = schema.nodeTypes.find((t) => t.name === node.type)!;
+  const key = primaryKeyKind === "long" ? Number(node.key) : node.key;
+  // An Int64 beyond JS precision must reach the lexer as its exact decimal digits.
+  const literal = typeof key === "number" && !Number.isSafeInteger(key) && /^-?\d+$/.test(node.key);
   const where = canReturnToStart(node, step) ? " WHERE b <> a" : "";
-  const returned = count ? "count(b)" : `b LIMIT ${SEARCH_AROUND_LIMIT}`;
+  const returned = count ? "count(DISTINCT b)" : `DISTINCT b ORDER BY b LIMIT ${SEARCH_AROUND_LIMIT}`;
 
   return {
-    query: `MATCH (a:${node.type} {${keyProperty}: $key})${pattern(step)}${where} RETURN ${returned}`,
-    params: { key: node.key },
+    query: `MATCH (a:${node.type} {${primaryKey}: ${literal ? node.key : "$key"}})${pattern(step)}${where} RETURN ${returned}`,
+    params: literal ? {} : { key },
   };
 }

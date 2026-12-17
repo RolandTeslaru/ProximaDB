@@ -6,4 +6,6 @@ edition.workspace = true
 [dependencies]
 datafusion.workspace = true
 proxima-core.workspace = true
+proxima-kinetic.workspace = true
+thiserror.workspace = true
 proxima-gql.workspace = true

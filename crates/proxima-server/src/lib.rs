@@ -5,11 +5,12 @@
 //! | `GET /health` | how big the loaded graph is |
 //! | `GET /schema` | node types with their properties and kinds, and link types with their ends |
 //! | `GET /node?type=User&key=101` | one node's loaded properties |
-//! | `POST /gql` `{"query": "…", "params": {…}}` | a GQL query. For now it's parsed only: a mistake comes back with its byte position, a correct query with its tokens, syntax tree, checked query and warnings (`{"parsed": {"tokens", "tree", "checked", "warnings"}}`), and a query that doesn't fit the graph, or parameters that don't fit the query, with the rule broken (`code`) and where (`at`..`end`), until the engine runs queries |
+//! | `POST /gql` | execute a checked query and return rows, matched graph and diagnostics. Pass `analyze_only: true` to skip execution. |
 //!
-//! The graph is read-only for now, shared by every request.
+//! Each request pins one published Kinetic view. The HTTP API is read-only.
 
 mod checked_json;
+mod result;
 pub mod schema_file;
 mod values;
 
@@ -21,26 +22,32 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use proxima_collections::Id;
 use proxima_core::graph::Graph;
 use proxima_core::keys::Key;
 use proxima_core::link::LinkType;
 use proxima_gql::semantic_analyzer::{ParamValue, TypeError, Warning, check_parameters, typecheck};
+use proxima_kinetic::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 
-pub type Shared = Arc<Graph>;
+pub type Shared = Arc<Store>;
 
 
-/// The routes, over `graph`.
-pub fn router(graph: Shared) -> Router {
+/// Serve a loaded graph without an external writer.
+pub fn router(graph: Arc<Graph>) -> Router {
+    router_with_store(Arc::new(Store::new(graph)))
+}
+
+
+/// Serve the latest published view of a store shared with an in-process writer.
+pub fn router_with_store(store: Shared) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/schema", get(schema))
         .route("/node", get(node))
         .route("/gql", post(gql))
-        .with_state(graph)
+        .with_state(store)
 }
 
 
@@ -90,12 +97,13 @@ impl IntoResponse for ApiError {
 
 // ---------------------------------------------------------------- GET /health
 
-async fn health(State(graph): State<Shared>) -> Json<Value> {
-    let links: usize = graph.link_types.iter().map(|l| l.forward.len()).sum();
+async fn health(State(store): State<Shared>) -> Json<Value> {
+    let view = store.view();
+    let graph = view.base();
 
     Json(json!({
-        "nodes": graph.node_count(),
-        "links": links,
+        "nodes": view.node_count(),
+        "links": view.link_count(),
         "node_types": graph.node_types.len(),
         "link_types": graph.link_types.len(),
     }))
@@ -120,6 +128,7 @@ struct SchemaOut {
 struct NodeTypeOut {
     name: String,
     primary_key: String,
+    primary_key_kind: &'static str,
     properties: BTreeMap<String, &'static str>,
 }
 
@@ -143,7 +152,9 @@ struct ThroughLinkOut {
 }
 
 
-async fn schema(State(graph): State<Shared>) -> Json<SchemaOut> {
+async fn schema(State(store): State<Shared>) -> Json<SchemaOut> {
+    let view = store.view();
+    let graph = view.base();
     let type_name = |t: proxima_core::node::NodeTypeId| graph.node_types[t].name.clone();
 
     let node_types = graph
@@ -152,6 +163,7 @@ async fn schema(State(graph): State<Shared>) -> Json<SchemaOut> {
         .map(|t| NodeTypeOut {
             name: t.name.clone(),
             primary_key: t.primary_key_column.clone(),
+            primary_key_kind: t.key.kind.name(),
             properties: t
                 .properties
                 .iter()
@@ -207,9 +219,11 @@ struct NodeQuery {
 
 
 async fn node(
-    State(graph): State<Shared>,
+    State(store): State<Shared>,
     Query(q): Query<NodeQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let view = store.view();
+    let graph = view.base();
     let not_found = |what: String| ApiError::new(StatusCode::NOT_FOUND, what);
 
     let t = graph
@@ -230,21 +244,14 @@ async fn node(
         Key::Text(&q.key)
     };
 
-    let g = graph
+    let node = view
         .find(t, key)
         .ok_or_else(|| not_found(format!("no {} `{}`", q.node_type, q.key)))?;
-    let (_, local) = graph.node_type_mappings.get(g);
-
-    let properties: serde_json::Map<String, Value> = graph.node_types[t]
-        .properties
-        .iter()
-        .map(|p| (p.name.clone(), values::json(&p.values, local.index())))
-        .collect();
 
     Ok(Json(json!({
         "type": q.node_type,
         "key": q.key,
-        "properties": properties,
+        "properties": result::properties(&view, node),
     })))
 }
 
@@ -255,14 +262,29 @@ async fn node(
 struct GqlRequest {
     query: String,
     #[serde(default)]
+    analyze_only: bool,
+    #[serde(default)]
     params: BTreeMap<String, Value>,
 }
 
 
 async fn gql(
-    State(graph): State<Shared>,
+    State(store): State<Shared>,
     Json(request): Json<GqlRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let view = store.view();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(run_query(&view, request)))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "query worker stopped"))?
+}
+
+
+async fn run_query(
+    view: &proxima_kinetic::View,
+    request: GqlRequest,
+) -> Result<Json<Value>, ApiError> {
+    let graph = view.base();
     let text = &request.query;
     let mistake = |e: proxima_gql::lexical_parser::ParseError| ApiError {
         status: StatusCode::BAD_REQUEST,
@@ -275,13 +297,22 @@ async fn gql(
     let tokens = proxima_gql::lexical_parser::lexer::tokens(text).map_err(mistake)?;
     let query = proxima_gql::lexical_parser::parse(text).map_err(mistake)?;
 
-    let checked = typecheck(&graph, &query).map_err(type_error)?;
+    let checked = typecheck(graph, &query).map_err(type_error)?;
     let values = param_values(&request.params)?;
     let mut warnings = checked.warnings.clone();
 
     warnings.extend(check_parameters(&checked, &values).map_err(type_error)?);
 
-    // Until the engine runs queries, a valid query answers with what the front end made of it.
+    let mut response = if request.analyze_only {
+        json!({})
+    } else {
+        let started = std::time::Instant::now();
+        let answer = proxima_planner::execute(view, &checked, &values)
+            .await
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+        result::json(view, answer, started.elapsed().as_micros())
+    };
+
     let tokens: Vec<Value> = tokens
         .iter()
         .map(|t| {
@@ -294,14 +325,13 @@ async fn gql(
         })
         .collect();
 
-    Ok(Json(json!({
-        "parsed": {
-            "tokens": tokens,
-            "tree": query,
-            "checked": checked_json::json(&graph, &checked),
-            "warnings": warnings.iter().map(warning_json).collect::<Vec<_>>(),
-        }
-    })))
+    response["parsed"] = json!({
+        "tokens": tokens,
+        "tree": query,
+        "checked": checked_json::json(graph, &checked),
+        "warnings": warnings.iter().map(warning_json).collect::<Vec<_>>(),
+    });
+    Ok(Json(response))
 }
 
 
