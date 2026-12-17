@@ -44,6 +44,40 @@ pub struct CheckedQuery {
 }
 
 
+impl CheckedQuery {
+    /// Can each endpoint be represented by its first shortest walk? Other queries can observe
+    /// multiplicity, individual links, intermediate bindings, or a longer minimum path length.
+    pub fn reachability(&self) -> Option<(&CheckedPath, &Hop)> {
+        let [path] = self.paths.as_slice() else {
+            return None;
+        };
+        let [hop] = path.hops.as_slice() else {
+            return None;
+        };
+        if hop.min > 1 || hop.link.is_some() {
+            return None;
+        }
+
+        let one_per_pair = matches!(
+            path.search,
+            Some(Search::Any | Search::AnyShortest | Search::Shortest(1))
+        );
+        let distinct_rows = self.distinct && self.returns.iter().all(|r| !r.expr.has_aggregate());
+        let distinct_counts = self.returns.iter().all(|r| {
+            matches!(
+                r.expr.expr,
+                CheckedExpr::Count {
+                    distinct: true,
+                    arg: Some(_)
+                }
+            )
+        });
+
+        (one_per_pair || distinct_rows || distinct_counts).then_some((path, hop))
+    }
+}
+
+
 /// A `$parameter`: where it's first written, and the type its value must have (`None` when anything goes, as in
 /// `$x IS NULL`). A number kind accepts any number, as comparisons between numbers do.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,7 +140,8 @@ pub struct Hop {
     pub direction: Direction,
     /// How many links in a row: 1 and 1 without a repeat, `{1,3}` as 1 and 3.
     pub min: u32,
-    pub max: u32,
+    /// None means walk until the frontier is empty.
+    pub max: Option<u32>,
     pub to: VariableId,
 }
 

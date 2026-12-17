@@ -60,8 +60,21 @@ impl View {
     }
 
 
+    /// Size a node-indexed array for this view. Deleted nodes leave holes until compaction.
+    pub fn node_slots(&self) -> usize {
+        self.graph.node_count() + self.added.len()
+    }
+
+
+    /// A traversal can read packed tables directly while only property values have changed.
+    pub fn packed_topology(&self) -> Option<&Graph> {
+        (self.added.is_empty() && self.deleted.is_empty() && self.links.is_empty())
+            .then_some(&self.graph)
+    }
+
+
     pub fn node_count(&self) -> usize {
-        self.graph.node_count() + self.added.len() - self.deleted.len()
+        self.node_slots() - self.deleted.len()
     }
 
 

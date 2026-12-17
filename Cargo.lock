@@ -2126,10 +2126,13 @@ name = "proxima-planner"
 version = "0.0.1"
 dependencies = [
  "datafusion",
+ "proxima-collections",
  "proxima-core",
  "proxima-gql",
  "proxima-kinetic",
+ "rayon",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

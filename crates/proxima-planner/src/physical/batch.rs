@@ -10,7 +10,8 @@ use proxima_core::keys::Key;
 use proxima_core::node::{Id, NodeGlobalId, NodeTypeId};
 use proxima_kinetic::{Value, View};
 
-use super::walk::{Binding, Match};
+use super::Rows;
+use super::walk::Binding;
 use crate::QueryError;
 use crate::logical::Input;
 
@@ -46,33 +47,33 @@ pub(super) fn scan(
 }
 
 
-pub(super) fn batch(
-    view: &View,
-    inputs: &[Input],
-    rows: &[Match],
-) -> Result<RecordBatch, QueryError> {
+pub(super) fn batch(view: &View, inputs: &[Input], rows: &Rows) -> Result<RecordBatch, QueryError> {
     let ids = UInt64Array::from_iter_values(0..rows.len() as u64);
     let mut columns: Vec<(String, ArrayRef)> = vec![("witness".into(), Arc::new(ids))];
     let mut link_ids = HashMap::new();
 
     for (i, input) in inputs.iter().enumerate() {
         let values: ArrayRef = match input {
-            Input::Variable(v) => Arc::new(UInt64Array::from_iter_values(rows.iter().map(|row| {
-                match row.vars[*v].expect("variable bound") {
-                    Binding::Node(n) => n.index() as u64,
-                    Binding::Link(edge) => {
-                        let id = link_ids.len() as u64;
-                        *link_ids.entry(edge).or_insert(id)
+            Input::Variable(v) => {
+                Arc::new(UInt64Array::from_iter_values((0..rows.len()).map(|row| {
+                    match rows.binding(row, *v) {
+                        Binding::Node(n) => n.index() as u64,
+                        Binding::Link(edge) => {
+                            let id = link_ids.len() as u64;
+                            *link_ids.entry(edge).or_insert(id)
+                        }
                     }
-                }
-            }))),
+                })))
+            }
             Input::Property(v, name, kind) => {
                 let null = Scalar::try_new_null(&kind.data_type())?;
-                if rows.is_empty() {
+                if rows.len() == 0 {
                     null.to_array_of_size(0)?
                 } else {
-                    let cells = rows.iter().map(|row| {
-                        let node = row.node(*v).expect("property belongs to a node");
+                    let cells = (0..rows.len()).map(|row| {
+                        let Binding::Node(node) = rows.binding(row, *v) else {
+                            unreachable!("property belongs to a node")
+                        };
                         let value = property(view, node, name);
                         scalar(value).unwrap_or_else(|| null.clone())
                     });

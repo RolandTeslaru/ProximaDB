@@ -536,3 +536,82 @@ async fn label_scans_keep_live_keys_and_properties_aligned() {
     assert_eq!(body["rows"][2][2], "fresh");
     assert_eq!(body["graph"]["nodes"][2]["properties"]["status"], "fresh");
 }
+
+
+#[tokio::test]
+async fn unbounded_bfs_counts_endpoints_and_preserves_depth_semantics() {
+    let cases = [
+        (
+            "MATCH ANY SHORTEST (a:User {nodeId:101})-[]-*(b) RETURN count(DISTINCT b)",
+            6,
+        ),
+        (
+            "MATCH (a:User {nodeId:101})-[]-*(b) WHERE a <> b RETURN count(DISTINCT b)",
+            5,
+        ),
+        (
+            "MATCH (a:User {nodeId:101})-[:FOLLOWS]->+(b) RETURN count(DISTINCT b)",
+            2,
+        ),
+        (
+            "MATCH ANY SHORTEST (a:User {nodeId:101})-[:FOLLOWS]->*(b) RETURN count(*)",
+            3,
+        ),
+        (
+            "MATCH ANY SHORTEST (a:User {nodeId:101})-[:FOLLOWS]->{0,1}(b) RETURN count(b)",
+            2,
+        ),
+        (
+            "MATCH (a:User {nodeId:101})-[]->*(b:Device) RETURN count(DISTINCT b)",
+            2,
+        ),
+        (
+            "MATCH (a:User {nodeId:999})-[]-*(b) RETURN count(DISTINCT b)",
+            0,
+        ),
+        (
+            "MATCH (a:User)-[]-*(b:User) WHERE a.nodeId = 101 AND a <> b AND b.status = 'active' RETURN count(DISTINCT b)",
+            1,
+        ),
+        (
+            "MATCH (a:User {nodeId:101})-[]-*(b) WHERE a.nodeId = 333 RETURN count(DISTINCT b)",
+            0,
+        ),
+    ];
+    for (query, count) in cases {
+        let body = answer(query).await;
+        assert_eq!(body["rows"], json!([[count]]), "{query}");
+        assert_eq!(body["graph"]["nodes"], json!([]));
+        assert_eq!(body["graph"]["links"], json!([]));
+    }
+
+    let (status, body) = gql("MATCH (a:User)-[]-*(b) RETURN DISTINCT b").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("primary key"));
+}
+
+
+#[tokio::test]
+async fn reconstructs_only_the_returned_page_in_stored_edge_direction() {
+    let query = "MATCH ANY SHORTEST (a:User {nodeId:333})<-[:FOLLOWS]-*(b) WHERE a <> b RETURN b ORDER BY b.nodeId DESC LIMIT 1";
+    let first = answer(query).await;
+    assert_eq!(first["stats"]["total"], 2);
+    assert_eq!(first["graph"]["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(first["graph"]["links"].as_array().unwrap().len(), 1);
+    assert_eq!(first["graph"]["links"][0]["from"], "0:205");
+    assert_eq!(first["graph"]["links"][0]["to"], "0:333");
+
+    let second = answer("MATCH ANY SHORTEST (a:User {nodeId:333})<-[:FOLLOWS]-*(b) WHERE a <> b RETURN b ORDER BY b.nodeId DESC OFFSET 1 LIMIT 1").await;
+    assert_eq!(second["rows"][0][0]["key"], "101");
+    assert_eq!(second["graph"]["links"].as_array().unwrap().len(), 2);
+
+    let path = answer("MATCH ANY SHORTEST (a:Device {nodeId:'d2'})-[:USES|FOLLOWS]-*(b:User {nodeId:333}) RETURN a,b").await;
+    assert_eq!(path["stats"]["path_length"], 2);
+    let links = &path["graph"]["links"];
+    assert_eq!(links[0]["type"], "USES");
+    assert_eq!(links[0]["to"], "1:d2");
+    assert_eq!(links[1]["type"], "FOLLOWS");
+    assert_eq!(links[0]["from"], "0:205");
+    assert_eq!(links[1]["from"], "0:205");
+    assert_eq!(links[1]["to"], "0:333");
+}

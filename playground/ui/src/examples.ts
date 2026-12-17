@@ -23,6 +23,14 @@ export const EXAMPLES: Example[] = [
     params: { id: "ana" },
   },
   {
+    title: "Connected component size",
+    query: "MATCH ANY SHORTEST (a:User {nodeId: 'ana'})-[]-*(b) RETURN count(DISTINCT b)",
+  },
+  {
+    title: "Shortest routes to 10 devices",
+    query: "MATCH ANY SHORTEST (a:User {nodeId: 'ana'})-[]-*(b:Device) RETURN b ORDER BY b.nodeId LIMIT 10",
+  },
+  {
     title: "Shortest path",
     query: "MATCH ANY SHORTEST (a:User {nodeId: 'dan'})-[]->{1,6}(b:Device {nodeId: 'd1'}) RETURN a, b",
   },

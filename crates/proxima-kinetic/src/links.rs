@@ -15,6 +15,13 @@ pub(crate) struct Links {
 }
 
 
+impl Links {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.forward.is_empty() && self.backward.is_empty()
+    }
+}
+
+
 type Rows = HashMap<(LinkTypeId, NodeGlobalId), Row>;
 
 

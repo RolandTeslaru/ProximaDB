@@ -153,7 +153,8 @@ impl Walk<'_> {
         let mut frontier = vec![(start, Vec::<Link>::new())];
         let mut visits = HashMap::new();
 
-        for depth in 0..=hop.max {
+        let max = hop.max.expect("only bounded walks are enumerated");
+        for depth in 0..=max {
             let mut next = Vec::new();
             for (node, path) in frontier {
                 // Before the lower bound, reaching a node at two depths permits different continuations.
@@ -194,7 +195,7 @@ impl Walk<'_> {
                     }
                 }
 
-                if depth < hop.max {
+                if depth < max {
                     self.step(node, &path, hop, &mut next)?;
                 }
             }

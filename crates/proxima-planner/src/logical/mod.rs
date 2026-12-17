@@ -1,5 +1,6 @@
-//! Bind primary-key equalities to point lookups. Keep the equalities in the filter as well,
-//! so conflicting conditions on a variable cannot change the meaning of the query.
+//! Bind primary-key equalities to point lookups, then choose a column scan, a reachability
+//! search, or general pattern enumeration. Only reachability can consume the endpoint predicates
+//! directly. Other sources leave those comparisons for DataFusion.
 
 mod expr;
 
@@ -37,7 +38,16 @@ pub(crate) enum Input {
 
 pub(crate) enum Source {
     Scan(NodeTypeId),
+    Reach(Reach),
     Patterns(IndexVec<VariableId, Access>),
+}
+
+
+pub(crate) struct Reach {
+    pub start: Option<NodeGlobalId>,
+    pub target: Access,
+    pub exclude_start: bool,
+    pub count_only: bool,
 }
 
 
@@ -59,12 +69,68 @@ pub(crate) fn plan(
 ) -> Result<Plan, QueryError> {
     let mut access = IndexVec::filled(query.variables.len(), Access::Scan);
     let mut compiler = Compiler::new(query, params)?;
-    let mut filters = Vec::new();
+    let mut residual = Vec::new();
+    let mut exclude_start = false;
 
-    for filter in &query.filters {
-        lookup(view, query, &compiler.params, &mut access, filter);
-        filters.push(compiler.expr(filter)?);
+    // Only top-level conjunctions can supply independent lookup constraints.
+    let mut pending: Vec<_> = query.filters.iter().rev().collect();
+    while let Some(filter) = pending.pop() {
+        if let CheckedExpr::And(left, right) = &filter.expr {
+            pending.push(right);
+            pending.push(left);
+            continue;
+        }
+
+        if let Some((v, found)) = lookup(view, query, &compiler.params, filter) {
+            access[v] = match access[v] {
+                Access::Lookup(first) if found != first => Access::Lookup(None),
+                _ => Access::Lookup(found),
+            };
+        } else if different_nodes(filter) {
+            exclude_start = true;
+        } else {
+            residual.push(filter);
+        }
     }
+
+    let source = if let [path] = query.paths.as_slice()
+        && path.hops.is_empty()
+        && matches!(access[path.start], Access::Scan)
+        && let Some(&[t]) = query.variables[path.start].bound.node_types()
+    {
+        Source::Scan(t)
+    } else if let Some((path, hop)) = query.reachability()
+        && let Access::Lookup(start) = access[path.start]
+    {
+        Source::Reach(Reach {
+            start,
+            target: access[hop.to],
+            exclude_start,
+            count_only: residual.is_empty() && counts_endpoints(query, hop.to),
+        })
+    } else {
+        if query
+            .paths
+            .iter()
+            .flat_map(|p| &p.hops)
+            .any(|h| h.max.is_none())
+        {
+            return Err(QueryError::Invalid(
+                "unbounded reachability needs a start node selected by primary key".into(),
+            ));
+        }
+        Source::Patterns(access)
+    };
+
+    let conditions = if matches!(source, Source::Reach(_)) {
+        residual
+    } else {
+        query.filters.iter().collect()
+    };
+    let filters = conditions
+        .into_iter()
+        .map(|f| compiler.expr(f))
+        .collect::<Result<_, _>>()?;
 
     let grouped = query.returns.iter().any(|r| r.expr.has_aggregate());
     let mut groups = Vec::new();
@@ -95,17 +161,6 @@ pub(crate) fn plan(
         order.push(expr.sort(!item.descending, item.descending));
     }
 
-    // A flat scan needs no per-row graph bindings. Its Arrow columns are already in view order.
-    let source = if let [path] = query.paths.as_slice()
-        && path.hops.is_empty()
-        && matches!(access[path.start], Access::Scan)
-        && let Some(&[t]) = query.variables[path.start].bound.node_types()
-    {
-        Source::Scan(t)
-    } else {
-        Source::Patterns(access)
-    };
-
     Ok(Plan {
         source,
         inputs: compiler.inputs,
@@ -118,20 +173,38 @@ pub(crate) fn plan(
 }
 
 
+fn different_nodes(filter: &TypedExpr) -> bool {
+    let CheckedExpr::Compare(a, Comparison::NotEqual, b) = &filter.expr else {
+        return false;
+    };
+    matches!((&a.expr, &b.expr), (CheckedExpr::Variable(x), CheckedExpr::Variable(y)) if x != y)
+}
+
+
+/// The reachability source already emits one row per endpoint. With no residual predicates,
+/// the frontier sizes alone answer count(*), count(b) and count(DISTINCT b).
+fn counts_endpoints(query: &CheckedQuery, end: VariableId) -> bool {
+    let [item] = query.returns.as_slice() else {
+        return false;
+    };
+    match &item.expr.expr {
+        CheckedExpr::Count { arg: None, .. } => true,
+        CheckedExpr::Count { arg: Some(e), .. } => {
+            matches!(e.expr, CheckedExpr::Variable(v) if v == end)
+        }
+        _ => false,
+    }
+}
+
+
 fn lookup(
     view: &View,
     query: &CheckedQuery,
     params: &BTreeMap<String, ScalarValue>,
-    access: &mut IndexVec<VariableId, Access>,
     filter: &TypedExpr,
-) {
-    if let CheckedExpr::And(a, b) = &filter.expr {
-        lookup(view, query, params, access, a);
-        lookup(view, query, params, access, b);
-    }
-
+) -> Option<(VariableId, Option<NodeGlobalId>)> {
     let CheckedExpr::Compare(a, Comparison::Equal, b) = &filter.expr else {
-        return;
+        return None;
     };
 
     for (left, right) in [(a, b), (b, a)] {
@@ -148,13 +221,16 @@ fn lookup(
         let key = match &right.expr {
             CheckedExpr::Literal(Literal::Integer(n)) => Key::Int(*n),
             CheckedExpr::Literal(Literal::Text(s)) => Key::Text(s),
+            CheckedExpr::Literal(Literal::Null) => return Some((*variable, None)),
             CheckedExpr::Parameter(p) => match &params[p] {
+                ScalarValue::Null => return Some((*variable, None)),
                 ScalarValue::Int64(Some(n)) => Key::Int(*n),
                 ScalarValue::Utf8(Some(s)) => Key::Text(s),
                 _ => continue,
             },
             _ => continue,
         };
-        access[*variable] = Access::Lookup(view.find(t, key));
+        return Some((*variable, view.find(t, key)));
     }
+    None
 }

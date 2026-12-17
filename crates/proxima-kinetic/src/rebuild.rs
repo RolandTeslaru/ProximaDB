@@ -19,7 +19,7 @@ impl View {
     /// Materialize exactly this view, for a rebuild or for proxima_load::snapshot::write.
     pub fn pack(&self) -> Result<Graph, ArrowError> {
         let mut node_types = IndexVec::new();
-        let mut positions = vec![NodeLocalId::ZERO; self.graph.node_count() + self.added.len()];
+        let mut positions = vec![NodeLocalId::ZERO; self.node_slots()];
         let mut counts = Vec::new();
 
         for (t, base) in self.graph.node_types.iter_ids() {

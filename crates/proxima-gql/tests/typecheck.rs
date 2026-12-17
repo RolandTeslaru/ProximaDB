@@ -327,8 +327,14 @@ fn narrowing_reaches_back_across_hops() {
 fn a_repeat_keeps_its_bounds() {
     let q = check("MATCH (a:User)-[:FOLLOWS]->{1,3}(b)-[:USES]->(d) RETURN b");
 
-    assert_eq!((q.paths[0].hops[0].min, q.paths[0].hops[0].max), (1, 3));
-    assert_eq!((q.paths[0].hops[1].min, q.paths[0].hops[1].max), (1, 1));
+    assert_eq!(
+        (q.paths[0].hops[0].min, q.paths[0].hops[0].max),
+        (1, Some(3))
+    );
+    assert_eq!(
+        (q.paths[0].hops[1].min, q.paths[0].hops[1].max),
+        (1, Some(1))
+    );
 }
 
 
@@ -752,4 +758,38 @@ fn limit_without_order_by_warns() {
         warnings("MATCH (a:User) RETURN a ORDER BY a.age LIMIT 5"),
         []
     );
+}
+
+
+#[test]
+fn unbounded_reachability_narrows_types_through_cycles_and_zero_steps() {
+    let q = check("MATCH ANY SHORTEST (a:User)-[:USES]->*(d) RETURN d");
+    assert_eq!(types(&q, "d"), ["User", "Device"]);
+    assert_eq!(q.paths[0].hops[0].max, None);
+
+    let q = check("MATCH (a:User)-[:USES]->+(d) RETURN DISTINCT d");
+    assert_eq!(types(&q, "d"), ["Device"]);
+    let q = check("MATCH (d:Device)<-[]-+(x) RETURN count(DISTINCT x)");
+    assert_eq!(types(&q, "x"), ["User"]);
+    assert_eq!(link_types(&q, 0), ["FOLLOWS", "USES"]);
+
+    let q = check("MATCH ANY SHORTEST (d:Device)-[]-*(x:Company) RETURN x");
+    assert_eq!(link_types(&q, 0), ["FOLLOWS", "USES", "WORKS_AT"]);
+    assert_eq!(
+        mistake("MATCH ANY SHORTEST (d:Device)-[:USES]->+(x) RETURN x").0,
+        Code::NoLinkType
+    );
+}
+
+
+#[test]
+fn rejects_unbounded_walk_multiplicity() {
+    for text in [
+        "MATCH (a:User)-[]->*(b) RETURN count(b)",
+        "MATCH (a:User)-[]->+(b) RETURN DISTINCT count(*)",
+        "MATCH (a:User)-[]->{2,}(b) RETURN DISTINCT b",
+        "MATCH ALL SHORTEST (a:User)-[]->*(b) RETURN b",
+    ] {
+        assert_eq!(mistake(text).0, Code::BadRepeat, "{text}");
+    }
 }

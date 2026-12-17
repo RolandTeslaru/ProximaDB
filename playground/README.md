@@ -53,7 +53,29 @@ distinct results the graph keeps one representative match per returned row. `sta
 before pagination. `stats.rows` counts rows sent, capped at 10,000. Set `"analyze_only": true` to get
 just the `parsed` diagnostics.
 
-Repeated links require an upper bound. Walks may revisit nodes and links, so use `DISTINCT` for unique
-endpoints. Path selectors such as `ANY SHORTEST` currently support one link pattern, which can repeat.
-Named paths and repeated groups are unsupported. Graph expansion has a work limit and happens before
-pagination, so restrict the starting key and hop range when exploring dense graphs.
+## Reachability and shortest paths
+
+Start at one node selected by primary key. Use `-[]-*` to follow all link types in both directions
+until there are no new nodes. This counts the entire connected component including Ana.
+
+```gql
+MATCH ANY SHORTEST (a:User {nodeId: 'ana'})-[]-*(b)
+RETURN count(DISTINCT b)
+```
+
+Use `-[]->*` for outgoing links or `<-[]-*` for incoming links. The zero-length walk in `*` includes
+the start. Use `WHERE b <> a` to exclude it. With `+` a cycle can lead back to the start.
+
+```gql
+MATCH ANY SHORTEST (a:User {nodeId: 'ana'})-[]-*(b:Device)
+RETURN b ORDER BY b.nodeId LIMIT 10
+```
+
+Breadth-first search keeps one shortest route per endpoint. Counts need no parents. The canvas
+reconstructs paths for the returned page only, keeping each link's original direction. Equal-length
+routes may yield different valid paths. Endpoint filters do not restrict intermediate nodes.
+
+Unbounded queries require one link pattern and a result that can use one route per endpoint, such as
+`ANY SHORTEST`, `RETURN DISTINCT b` or `RETURN count(DISTINCT b)`. Queries that need every walk,
+such as plain `RETURN count(b)`, still require an explicit upper bound and have an expansion budget.
+Named paths and repeated groups are unsupported.
